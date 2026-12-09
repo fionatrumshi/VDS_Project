@@ -71,39 +71,18 @@ placeholder_sources <- c("unspecified unreleased", "unknown", "unspecified",
 max_names_in_tooltip <- 5
 
 # =============================================================================
-# Data preparation: Plot 1 (world map over time)
+# Plot 1 (world map) lives in its own file: p1.R
 # =============================================================================
 
-map_data_yr <- all_models %>%
-  filter(!is.na(Country_of_organization) & Country_of_organization != "") %>%
-  mutate(year = year(ymd(Publication_date))) %>%
-  filter(!is.na(year)) %>%
-  rename(region = Country_of_organization) %>%
-  select(region, year) %>%
-  separate_rows(region, sep = ",\\s*") %>%
-  mutate(region = recode(region,
-                         "United States of America" = "USA",
-                         "United Kingdom of Great Britain and Northern Ireland" = "UK",
-                         "Korea (Republic of)" = "South Korea",
-                         "Iran (Islamic Republic of)" = "Iran",
-                         "Czechia" = "Czech Republic",
-                         "Hong Kong" = "China",
-                         "Macao" = "China")) %>%
-  filter(region != "Multinational") %>%
-  count(region, year) %>%
-  arrange(year)
+source("p1.R")
 
-map_breaks <- c(0, 10, 25, 50, 100, 400)
-map_labels <- paste(head(map_breaks, -1), "to", tail(map_breaks, -1))
-k <- length(map_labels)
-map_cols <- colorRampPalette(c("gray80", "navyblue"))(k)
-
-map_data_yr <- map_data_yr %>%
-  mutate(bin = cut(n, breaks = map_breaks, include.lowest = TRUE, labels = FALSE))
-
-stepped_scale <- unlist(lapply(seq_len(k), function(i) {
-  list(list((i - 1) / k, map_cols[i]), list(i / k, map_cols[i]))
-}), recursive = FALSE)
+# Organization types of each model, e.g. "Industry,Academia" -> c("industry", "academia").
+# Used to filter all plots by the organization type checkboxes in the header.
+model_org_types <- lapply(
+  strsplit(tolower(ifelse(is.na(all_models$Organization_categorization), "",
+                          all_models$Organization_categorization)), ","),
+  trimws
+)
 
 
 # =============================================================================
@@ -155,91 +134,67 @@ ui <- fluidPage(
   
   titlePanel(app_title),
   
-  sidebarLayout(
-    
-    # Sidebar: one section per plot, each input only affects its own plot
-    sidebarPanel(
-      width = 3,
-      
-      h5("Plot 2: AI Use Cases Over Time"),
-      
-      sliderInput(
-        inputId = "year_range",
-        label = "Publication Year Range",
-        min = min_year,
-        max = max_year,
-        value = c(default_start, max_year),
-        sep = ""
+  # Control bar at the top: the year range & the organization controls filters all plots,
+  wellPanel(
+    fluidRow(
+      column(4,
+             h5("All plots: Time Span"),
+             sliderInput(
+               inputId = "year_range",
+               label = "Publication Year Range",
+               min = min_year,
+               max = max_year,
+               value = c(default_start, max_year),
+               sep = ""
+             )
       ),
-      
-      selectInput(
-        inputId = "use_case_col",
-        label = "Use Case Column",
-        choices = c("Domain", "Task"),
-        selected = "Domain"
-      ),
-      
-      sliderInput(
-        inputId = "top_n",
-        label = "Top Use Cases to Display",
-        min = 3,
-        max = 12,
-        value = 7,
-        step = 1
-      ),
-      
-      hr(),
-      h5("Plot 3: Top 5 Training Data Sources"),
-      
-      selectInput(
-        inputId = "plot3_org_type",
-        label = "Organization Type",
-        choices = c("Industry", "Academia", "Research collective", "Government"),
-        selected = "Industry"
-      ),
-      
-      checkboxInput(
-        inputId = "hide_unspecified",
-        label = "Hide unspecified / unknown sources",
-        value = TRUE
-      ),
-      
-      hr(),
-      h5("Plot 4: Code Accessibility"),
-      
-      checkboxGroupInput(
-        inputId = "plot4_org_type",
-        label = "Type of organization:",
-        choices  = c("Industry", "Academia", "Research collective"),
-        selected = c("Industry", "Academia", "Research collective")
+      column(8,
+             h5("All plots: Type of Organization"),
+             checkboxGroupInput(
+               inputId = "org_types",
+               label = "Type of organization:",
+               choices  = c("Industry", "Academia", "Research collective", "Government"),
+               selected = c("Industry", "Academia", "Research collective"),
+               inline   = TRUE
+             ),
+             h5("Plots 3 & 4: Missing Data"),
+             checkboxInput(
+               inputId = "include_missing",
+               label = "Include missing / unknown data",
+               value = FALSE
+             )
       )
+    )
+  ),
+  
+  # 4 plots in a 2 x 2 grid below the control bar
+  fluidRow(
+    column(6,
+           h4("AI models by country of over time"),
+           plotlyOutput("plot1")
     ),
-    
-    # Main panel: 4 plots in a 2 x 2 grid
-    mainPanel(
-      width = 9,
-      
-      fluidRow(
-        column(6,
-               h4("AI models by country of organization over time"),
-               plotlyOutput("plot1")
-        ),
-        column(6,
-               h4("AI use cases over time"),
-               plotlyOutput("plot2")
-        )
-      ),
-      
-      fluidRow(
-        column(6,
-               h4("Top 5 training data sources by organization type"),
-               plotlyOutput("plot3")
-        ),
-        column(6,
-               h4("Code accessibility of leading organizations by type"),
-               plotOutput("plot4")
-        )
-      )
+    column(6,
+           h4("AI use cases over time"),
+           # Domain / Task switch sits directly above its graph
+           selectInput(
+             inputId = "use_case_col",
+             label = "Use Case Column",
+             choices = c("Domain", "Task"),
+             selected = "Domain",
+             width = "200px"
+           ),
+           plotlyOutput("plot2")
+    )
+  ),
+  
+  fluidRow(
+    column(6,
+           h4("Top 5 training data sources"),
+           plotlyOutput("plot3")
+    ),
+    column(6,
+           h4("Code accessibility of leading organizations"),
+           plotOutput("plot4")
     )
   )
 )
@@ -251,44 +206,35 @@ ui <- fluidPage(
 
 server <- function(input, output, session) {
   
-  # Plot 1: world map with year slider (plotly)
+  # TRUE for models with at least one of the checked organization types
+  org_keep <- reactive({
+    validate(need(length(input$org_types) > 0, "Select at least one type of organization"))
+    target <- tolower(input$org_types)
+    vapply(model_org_types, function(x) any(x %in% target), logical(1))
+  })
+  
+  # Plot 1: world map, models per country summed over the selected time span
+  # and filtered by organization type (code in plot1_world_map.R)
+  map_data_yr <- reactive({
+    prepare_map_data(all_models[org_keep(), , drop = FALSE])
+  })
+  
   output$plot1 <- renderPlotly({
-    plot_ly(
-      map_data_yr,
-      type = "choropleth",
-      locationmode = "country names",
-      locations = ~region,
-      z = ~bin,
-      frame = ~year,
-      text = ~paste0(region, ": ", n, ifelse(n == 1, " Model", " Models")),
-      hoverinfo = "text",
-      colorscale = stepped_scale,
-      zmin = 0.5,
-      zmax = k + 0.5,
-      marker = list(line = list(color = "white", width = 0.3)),
-      colorbar = list(
-        title = "Number of models",
-        tickvals = seq_len(k),
-        ticktext = map_labels,
-        len = 0.6
-      )
-    ) %>%
-      layout(
-        geo = list(showframe = FALSE, showcoastlines = FALSE,
-                   landcolor = "#F7F7F7", showland = TRUE,
-                   projection = list(type = "natural earth"))
-      ) %>%
-      animation_opts(frame = 800, redraw = TRUE) %>%
-      animation_slider(currentvalue = list(prefix = "Year: "))
+    req(input$year_range)
+    p <- plot1_world_map(map_data_yr(), input$year_range[1], input$year_range[2])
+    validate(need(!is.null(p), "No data for the selected years."))
+    p
   })
   
   # Plot 2
   # Reactive dataset for Plot 2
   plot2_data <- reactive({
-    req(input$year_range, input$use_case_col, input$top_n)
+    req(input$year_range, input$use_case_col)
+    top_n <- 12   # fixed number of use cases shown (the rest are grouped as "Other")
     
     df <- all_models[
-      !is.na(all_models$Year) &
+      org_keep() &
+        !is.na(all_models$Year) &
         all_models$Year >= input$year_range[1] &
         all_models$Year <= input$year_range[2],
       c("Year", input$use_case_col, model_name_col),
@@ -316,7 +262,7 @@ server <- function(input, output, session) {
     
     # Keep the top N categories and lump the rest into "Other"
     counts_total <- sort(table(df$UseCase), decreasing = TRUE)
-    top_cats <- names(counts_total)[seq_len(min(input$top_n, length(counts_total)))]
+    top_cats <- names(counts_total)[seq_len(min(top_n, length(counts_total)))]
     df$UseCase <- ifelse(df$UseCase %in% top_cats, df$UseCase, "Other")
     
     # unique(): the data itself can contain a category called "Other"
@@ -375,6 +321,16 @@ server <- function(input, output, session) {
     df <- plot2_data()
     n_cats <- nlevels(df$UseCase)
     
+    # x axis: whole years only; with a single year plotly would otherwise
+    # show no usable year label, so set range and ticks explicitly
+    years <- sort(unique(df$Year))
+    x_axis <- list(title = "Publication Year", tickformat = "d",
+                   range = c(min(years) - 0.5, max(years) + 0.5))
+    if (length(years) <= 15) {
+      x_axis$tickvals <- years
+      x_axis$ticktext <- as.character(years)
+    }
+    
     plot_ly(
       df,
       x = ~Year,
@@ -385,11 +341,16 @@ server <- function(input, output, session) {
       mode = "lines+markers",
       line = list(width = 2),
       marker = list(size = 6),
-      text = ~Hover,
+      # I(): keep the tooltip text as an array even when a line has only one
+      # point (single selected year); otherwise plotly unboxes it and the
+      # hover text does not show up
+      text = ~I(Hover),
+      hoverinfo = "text",
       hovertemplate = "%{text}<extra></extra>"
     ) %>%
       layout(
-        xaxis = list(title = "Publication Year", tickformat = "d"),
+        hoverlabel = list(align = "left"),
+        xaxis = x_axis,
         yaxis = list(title = "Number of AI Models", rangemode = "tozero"),
         legend = list(
           orientation = "h",
@@ -403,41 +364,50 @@ server <- function(input, output, session) {
   # Plot 3
   # Reactive dataset for Plot 3: top 5 training data sources for one org type
   plot3_data <- reactive({
-    req(input$plot3_org_type)
     validate(
+      need(length(input$org_types) > 0, "Select at least one type of organization"),
       need(!is.na(org_type_col), "Column 'Organization categorization' not found in the CSV."),
       need(!is.na(dataset_col),  "Column 'Training dataset' not found in the CSV.")
     )
     
+    req(input$year_range)
+    in_range <- !is.na(all_models$Year) &
+      all_models$Year >= input$year_range[1] &
+      all_models$Year <= input$year_range[2]
+    
     df <- data.frame(
-      OrgType = as.character(all_models[[org_type_col]]),
-      Dataset = as.character(all_models[[dataset_col]]),
+      OrgType = as.character(all_models[[org_type_col]][in_range]),
+      Dataset = as.character(all_models[[dataset_col]][in_range]),
       stringsAsFactors = FALSE
     )
     df$OrgType[is.na(df$OrgType)] <- ""
     
     # A model can belong to several org types (e.g. "Industry,Academia"):
-    # keep it if any of them matches the selection (case-insensitive)
+    # keep it if any of them is among the checked types (case-insensitive)
     org_split <- strsplit(df$OrgType, ",")
-    target <- tolower(input$plot3_org_type)
-    keep <- vapply(org_split, function(x) target %in% tolower(trimws(x)), logical(1))
+    target <- tolower(input$org_types)
+    keep <- vapply(org_split, function(x) any(tolower(trimws(x)) %in% target), logical(1))
     df <- df[keep, , drop = FALSE]
     n_models_org <- nrow(df)
     
-    df$Dataset <- trimws(as.character(df$Dataset))
-    df <- df[!is.na(df$Dataset) & df$Dataset != "", , drop = FALSE]
+    org_label <- paste(input$org_types, collapse = ", ")
     validate(need(n_models_org > 0,
-                  paste0("No models with organization type '", input$plot3_org_type, "'.")))
+                  paste0("No models for organization type(s): ", org_label)))
+    
+    # Models without any data source info count as "Missing" (shown only if
+    # missing data is included)
+    df$Dataset <- trimws(as.character(df$Dataset))
+    df$Dataset[is.na(df$Dataset) | df$Dataset == ""] <- "Missing"
     
     # A model can use several data sources: count each one (once per model)
     ds_split <- lapply(strsplit(df$Dataset, ","), function(x) unique(trimws(x)))
     sources <- unlist(ds_split)
     sources <- sources[!is.na(sources) & sources != ""]
-    if (isTRUE(input$hide_unspecified)) {
-      sources <- sources[!tolower(sources) %in% placeholder_sources]
+    if (!isTRUE(input$include_missing)) {
+      sources <- sources[!tolower(sources) %in% c("missing", placeholder_sources)]
     }
     validate(need(length(sources) > 0,
-                  paste0("No training data source information for '", input$plot3_org_type, "'.")))
+                  paste0("No training data source information for: ", org_label)))
     
     counts <- sort(table(sources), decreasing = TRUE)
     top <- head(counts, 5)
@@ -453,7 +423,7 @@ server <- function(input, output, session) {
       "Models trained on it: ", out$Models, "<br>",
       "Share of the top 5: ", sprintf("%.1f", 100 * out$Models / sum(out$Models)), "%<br>",
       "Used by ", sprintf("%.1f", 100 * out$Models / n_models_org),
-      "% of all ", input$plot3_org_type, " models (", n_models_org, ")"
+      "% of all models of the selected types (", n_models_org, ")"
     )
     out
   })
@@ -477,19 +447,31 @@ server <- function(input, output, session) {
       )
     ) %>%
       layout(
-        title = list(text = paste0("Top 5 training data sources: ", input$plot3_org_type),
-                     font = list(size = 14)),
+        #title = list(text = paste0("Top 5 training data sources: ",
+                                   #paste(input$org_types, collapse = ", ")),
+                     #font = list(size = 14)),
         legend = list(orientation = "h", x = 0, y = -0.1)
       )
   })
   
   # Plot 4: heat map of training code accessibility by organization type
   heat_data <- reactive({
-    validate(need(length(input$plot4_org_type) > 0, "Select at least one type of organization"))
+    validate(need(length(input$org_types) > 0, "Select at least one type of organization"))
     
     # keep organizations of the selected types
+    req(input$year_range)
     selected <- org_data %>%
-      filter(org_type %in% input$plot4_org_type)
+      filter(org_type %in% input$org_types,
+             !is.na(Year),
+             Year >= input$year_range[1], Year <= input$year_range[2])
+    
+    # drop models without accessibility info unless missing data is included
+    levels_shown <- access_levels
+    if (!isTRUE(input$include_missing)) {
+      selected <- selected %>% filter(Training_code_accessibility != "Missing")
+      levels_shown <- setdiff(access_levels, "Missing")
+    }
+    validate(need(nrow(selected) > 0, "No data for the selected organization types"))
     
     top_org <- selected %>%
       group_by(Organization) %>%
@@ -501,14 +483,15 @@ server <- function(input, output, session) {
     selected %>%
       filter(Organization %in% top_org) %>%
       count(Organization, Training_code_accessibility) %>%
-      complete(Organization, Training_code_accessibility = access_levels,
+      filter(Training_code_accessibility %in% levels_shown) %>%
+      complete(Organization, Training_code_accessibility = levels_shown,
                fill = list(n = 0)) %>%
       group_by(Organization) %>%
       mutate(prop = n / sum(n), N = sum(n)) %>%
       ungroup() %>%
       mutate(Organization = factor(Organization, levels = top_org),
              Training_code_accessibility = factor(Training_code_accessibility,
-                                                  levels = access_levels))
+                                                  levels = levels_shown))
   })
   
   output$plot4 <- renderPlot({
