@@ -15,7 +15,7 @@ app_title <- "Key factors driving machine learning progress of AI/ML models"
 
 # change path if necessary
 # UTF-8 + quote handling: abstracts contain quotes, commas and line breaks
-all_models <- read.csv("datasets/all_ai_models.csv", sep = ",", quote = "\"",
+all_models <- read.csv("all_ai_models.csv", sep = ",", quote = "\"",
                        encoding = "UTF-8", fileEncoding = "UTF-8",
                        stringsAsFactors = FALSE)
 colnames(all_models)
@@ -46,7 +46,7 @@ if (length(valid_years) == 0) {
 
 min_year <- min(valid_years)
 max_year <- max(valid_years)
-default_start <- if (min_year < 2010 && max_year >= 2015) 2010 else min_year
+default_start <- min_year
 
 # Column holding the model name (used in the Plot 2 hover tooltip).
 # Falls back to the first column if no "Model"/"System" column exists.
@@ -71,10 +71,96 @@ placeholder_sources <- c("unspecified unreleased", "unknown", "unspecified",
 max_names_in_tooltip <- 5
 
 # =============================================================================
-# Plot 1 (world map) lives in its own file: p1.R
+# Data preparation & plot function: Plot 1 (world map)
 # =============================================================================
 
-source("p1.R")
+# Map of the World for the Organisations: "region of Organization" on a world
+# map, with colour coding for the number of AI models created in the selected
+# time span.
+
+# Number of models per country and year.
+# Some models were created in several countries ("USA, UK"): we split them
+# into one row per country. Country names are renamed to the names plotly uses.
+prepare_map_data <- function(all_models) {
+  all_models %>%
+    filter(!is.na(Country_of_organization) & Country_of_organization != "") %>%
+    mutate(year = year(ymd(Publication_date))) %>%
+    filter(!is.na(year)) %>%
+    rename(region = Country_of_organization) %>%
+    select(region, year) %>%
+    separate_rows(region, sep = ",\\s*") %>%
+    mutate(region = recode(region,
+                           "United States of America" = "USA",
+                           "United Kingdom of Great Britain and Northern Ireland" = "UK",
+                           "Korea (Republic of)" = "South Korea",
+                           "Iran (Islamic Republic of)" = "Iran",
+                           "Czechia" = "Czech Republic",
+                           "Hong Kong" = "China",
+                           "Macao" = "China")) %>%
+    filter(region != "Multinational") %>%
+    count(region, year) %>%
+    arrange(year)
+}
+
+# Interval classes for the colour legend. Counts are summed over the time span,
+# so the classes go up to several thousand (last class is open-ended)
+map_breaks <- c(0, 10, 25, 50, 100, 250, 500, 1000, Inf)
+map_labels <- c(paste(head(map_breaks, -2), "to", head(map_breaks[-1], -1)),
+                paste("over", map_breaks[length(map_breaks) - 1]))
+k <- length(map_labels)
+
+# Map colours: light yellow (few models) -> dark purple (many models).
+# To use other colours, change this line, e.g.
+#   colorRampPalette(c("#FEE8C8", "#B30000"))(k)   # light orange -> dark red
+map_cols <- viridisLite::viridis(k, direction = -1)
+
+# Stepped colour scale: one solid colour per class
+stepped_scale <- unlist(lapply(seq_len(k), function(i) {
+  list(list((i - 1) / k, map_cols[i]), list(i / k, map_cols[i]))
+}), recursive = FALSE)
+
+# map_data_yr: output of prepare_map_data(); year_from / year_to: time span
+plot1_world_map <- function(map_data_yr, year_from, year_to, show_title = FALSE) {
+
+  # Total number of models per country in the time span
+  map_df <- map_data_yr %>%
+    filter(year >= year_from, year <= year_to) %>%
+    group_by(region) %>%
+    summarise(n = sum(n), .groups = "drop") %>%
+    mutate(bin = cut(n, breaks = map_breaks, include.lowest = TRUE, labels = FALSE))
+
+  if (nrow(map_df) == 0) return(NULL)
+
+  span <- if (year_from == year_to) as.character(year_from) else paste0(year_from, "-", year_to)
+
+  plot_ly(
+    map_df,
+    type = "choropleth",
+    locationmode = "country names",
+    locations = ~region,
+    z = ~bin,
+    # I(): keeps hover text working when only one country has data
+    text = ~I(paste0("<b>", region, "</b><br>",
+                     n, ifelse(n == 1, " model", " models"), " (", span, ")")),
+    hoverinfo = "text",
+    colorscale = stepped_scale,
+    zmin = 0.5,
+    zmax = k + 0.5,
+    marker = list(line = list(color = "white", width = 0.3)),
+    colorbar = list(
+      title = "Number of models",
+      tickvals = seq_len(k),
+      ticktext = map_labels,
+      len = 0.6
+    )
+  ) %>%
+    layout(
+      title = if (show_title) paste0("AI models by country of organization, ", span) else NULL,
+      geo = list(showframe = FALSE, showcoastlines = FALSE,
+                 landcolor = "#F7F7F7", showland = TRUE,
+                 projection = list(type = "natural earth"))
+    )
+}
 
 # Organization types of each model, e.g. "Industry,Academia" -> c("industry", "academia").
 # Used to filter all plots by the organization type checkboxes in the header.
@@ -121,6 +207,9 @@ org_data <- all_models %>%
 access_levels <- c("Missing", "Unreleased", "Open (restricted use)",
                    "Open (non-commercial)", "Open source")
 
+# Text colour of Plot 4 (plotly's default would be "#444444")
+plotly_text_col <- "black"
+
 
 # =============================================================================
 # UI
@@ -138,10 +227,9 @@ ui <- fluidPage(
   wellPanel(
     fluidRow(
       column(4,
-             h5("All plots: Time Span"),
              sliderInput(
                inputId = "year_range",
-               label = "Publication Year Range",
+               label = "Publication Year",
                min = min_year,
                max = max_year,
                value = c(default_start, max_year),
@@ -149,15 +237,14 @@ ui <- fluidPage(
              )
       ),
       column(8,
-             h5("All plots: Type of Organization"),
              checkboxGroupInput(
                inputId = "org_types",
-               label = "Type of organization:",
+               label = "Type of organization",
                choices  = c("Industry", "Academia", "Research collective", "Government"),
                selected = c("Industry", "Academia", "Research collective"),
                inline   = TRUE
              ),
-             h5("Plots 3 & 4: Missing Data"),
+             h5("Missing Data"),
              checkboxInput(
                inputId = "include_missing",
                label = "Include missing / unknown data",
@@ -194,7 +281,7 @@ ui <- fluidPage(
     ),
     column(6,
            h4("Code accessibility of leading organizations"),
-           plotOutput("plot4")
+           plotlyOutput("plot4")
     )
   )
 )
@@ -214,7 +301,7 @@ server <- function(input, output, session) {
   })
   
   # Plot 1: world map, models per country summed over the selected time span
-  # and filtered by organization type (code in plot1_world_map.R)
+  # and filtered by organization type (functions defined above)
   map_data_yr <- reactive({
     prepare_map_data(all_models[org_keep(), , drop = FALSE])
   })
@@ -223,6 +310,25 @@ server <- function(input, output, session) {
     req(input$year_range)
     p <- plot1_world_map(map_data_yr(), input$year_range[1], input$year_range[2])
     validate(need(!is.null(p), "No data for the selected years."))
+
+    # Missing data: models without a country cannot be drawn on the map,
+    # so their number is written below the map instead
+    if (isTRUE(input$include_missing)) {
+      country <- trimws(all_models$Country_of_organization)
+      n_missing <- sum(org_keep() &
+                         !is.na(all_models$Year) &
+                         all_models$Year >= input$year_range[1] &
+                         all_models$Year <= input$year_range[2] &
+                         (is.na(country) | country == ""))
+      p <- p %>% layout(annotations = list(
+        text = paste0("Not on the map: ", n_missing,
+                      ifelse(n_missing == 1, " model", " models"),
+                      " with unknown country"),
+        x = 0.5, y = 0, xref = "paper", yref = "paper",
+        xanchor = "center", yanchor = "top",
+        showarrow = FALSE, font = list(size = 12)
+      ))
+    }
     p
   })
   
@@ -243,7 +349,15 @@ server <- function(input, output, session) {
     names(df) <- c("Year", "UseCase", "ModelName")
     df$UseCase <- trimws(as.character(df$UseCase))
     df$ModelName <- trimws(as.character(df$ModelName))
-    df <- df[!is.na(df$UseCase) & df$UseCase != "", , drop = FALSE]
+
+    # Missing data: models without a use case get their own "Missing" line
+    # (only if missing data is included, otherwise they are dropped)
+    no_use_case <- is.na(df$UseCase) | df$UseCase == ""
+    if (isTRUE(input$include_missing)) {
+      df$UseCase[no_use_case] <- "Missing"
+    } else {
+      df <- df[!no_use_case, , drop = FALSE]
+    }
     
     # Always split multi-label entries (e.g., "Language,Vision") into separate rows
     if (nrow(df) > 0) {
@@ -260,13 +374,16 @@ server <- function(input, output, session) {
     
     validate(need(nrow(df) > 0, "No data available for the selected filters."))
     
-    # Keep the top N categories and lump the rest into "Other"
-    counts_total <- sort(table(df$UseCase), decreasing = TRUE)
+    # Keep the top N categories and lump the rest into "Other".
+    # "Missing" is never lumped into "Other": it always keeps its own line.
+    counts_total <- sort(table(df$UseCase[df$UseCase != "Missing"]), decreasing = TRUE)
     top_cats <- names(counts_total)[seq_len(min(top_n, length(counts_total)))]
-    df$UseCase <- ifelse(df$UseCase %in% top_cats, df$UseCase, "Other")
-    
+    df$UseCase <- ifelse(df$UseCase %in% c(top_cats, "Missing"), df$UseCase, "Other")
+
     # unique(): the data itself can contain a category called "Other"
-    levels_order <- unique(c(top_cats, if ("Other" %in% df$UseCase) "Other"))
+    levels_order <- unique(c(top_cats,
+                             if ("Other" %in% df$UseCase) "Other",
+                             if ("Missing" %in% df$UseCase) "Missing"))
     df$UseCase <- factor(df$UseCase, levels = levels_order)
     
     # Aggregate counts per year and use case (filling missing years with 0)
@@ -423,7 +540,7 @@ server <- function(input, output, session) {
       "Models trained on it: ", out$Models, "<br>",
       "Share of the top 5: ", sprintf("%.1f", 100 * out$Models / sum(out$Models)), "%<br>",
       "Used by ", sprintf("%.1f", 100 * out$Models / n_models_org),
-      "% of all models of the selected types (", n_models_org, ")"
+      "% of all models of the selected types (N =", n_models_org, ")"
     )
     out
   })
@@ -494,24 +611,102 @@ server <- function(input, output, session) {
                                                   levels = levels_shown))
   })
   
-  output$plot4 <- renderPlot({
+  # Plot 4: interactive heat map (plotly). The number of models N of an
+  # organization is not printed under its name any more: it appears in a
+  # tooltip when hovering over the organization name or over one of its tiles.
+  output$plot4 <- renderPlotly({
     d <- heat_data()
-    
-    org_labels <- d %>%
-      distinct(Organization, N) %>%
-      mutate(label = paste0(Organization, "\n(N=", N, ")"))
-    
-    ggplot(d, aes(x = Organization, y = Training_code_accessibility, fill = prop)) +
-      geom_tile(color = "white") +
-      geom_text(aes(label = percent(prop, accuracy = 1), color = prop > 0.5), size = 3) +
-      scale_color_manual(values = c("black", "white"), guide = "none") +
-      scale_x_discrete(labels = setNames(org_labels$label, org_labels$Organization)) +
-      scale_fill_gradient(low = "gray95", high = "navyblue",
-                          labels = percent, limits = c(0, 1)) +
-      labs(x = NULL, y = "Training code accessibility", fill = "% of models") +
-      theme_minimal() +
-      theme(axis.text.x = element_text(angle = 45, hjust = 1),
-            panel.grid = element_blank())
+    org_order   <- levels(d$Organization)
+    level_order <- levels(d$Training_code_accessibility)
+
+    d <- d %>%
+      mutate(Organization = as.character(Organization),
+             Training_code_accessibility = as.character(Training_code_accessibility),
+             Hover = paste0(
+               "<b>", Organization, "</b> (N = ", N, " models)<br>",
+               Training_code_accessibility, ": ", n,
+               ifelse(n == 1, " model", " models"),
+               " (", percent(prop, accuracy = 1), ")"))
+
+    # N per organization, for the tooltip on the axis labels
+    org_n <- d %>% distinct(Organization, N)
+    org_n <- as.list(setNames(org_n$N, org_n$Organization))
+
+    # percentages written in the tiles: white on dark tiles, black otherwise
+    tile_labels <- lapply(seq_len(nrow(d)), function(i) list(
+      x = d$Organization[i],
+      y = d$Training_code_accessibility[i],
+      text = percent(d$prop[i], accuracy = 1),
+      showarrow = FALSE,
+      font = list(size = 12,
+                  color = if (d$prop[i] > 0.5) "white" else plotly_text_col)
+    ))
+
+    p <- plot_ly(
+      d,
+      x = ~Organization,
+      y = ~Training_code_accessibility,
+      z = ~prop,
+      type = "heatmap",
+      colorscale = list(c(0, 1), c("#F2F2F2", "#000080")),  # gray95 -> navyblue
+      zmin = 0, zmax = 1,
+      xgap = 2, ygap = 2,   # white lines between the tiles
+      text = ~Hover,
+      hovertemplate = "%{text}<extra></extra>",
+      colorbar = list(title = "% of models", tickformat = ".0%", len = 0.8)
+    ) %>%
+      layout(
+        font = list(color = plotly_text_col),
+        annotations = tile_labels,
+        hoverlabel = list(align = "left"),
+        xaxis = list(title = "", tickangle = -45, showgrid = FALSE,
+                     categoryorder = "array", categoryarray = org_order),
+        yaxis = list(title = "Training code accessibility", showgrid = FALSE,
+                     categoryorder = "array", categoryarray = level_order),
+        plot_bgcolor = "white"
+      )
+
+    # Tooltip "N = ... models" when hovering over an organization name on the
+    # x axis (plotly has no hover for axis labels, so this is added with JS)
+    htmlwidgets::onRender(p, "
+      function(el, x, orgN) {
+        el._orgN = orgN;
+        var tip = el.querySelector('.org-tip');
+        if (!tip) {
+          tip = document.createElement('div');
+          tip.className = 'org-tip';
+          tip.style.cssText = 'position:fixed; display:none; pointer-events:none;' +
+            'background:white; border:1px solid #444; border-radius:3px;' +
+            'padding:4px 8px; font-size:12px; color:black; z-index:1000;' +
+            'white-space:nowrap; font-family:\"Open Sans\", verdana, arial, sans-serif;';
+          el.appendChild(tip);
+        }
+        function bindLabels() {
+          el.querySelectorAll('.xtick text').forEach(function(t) {
+            var name = t.textContent;
+            if (!(name in el._orgN)) return;
+            var n = el._orgN[name];
+            t.style.pointerEvents = 'all';
+            t.style.cursor = 'help';
+            t.onmouseenter = function(e) {
+              tip.innerHTML = '<b>' + name + '</b><br>N = ' + n + (n == 1 ? ' model' : ' models');
+              tip.style.display = 'block';
+            };
+            t.onmousemove = function(e) {
+              tip.style.left = (e.clientX + 12) + 'px';
+              tip.style.top  = (e.clientY + 12) + 'px';
+            };
+            t.onmouseleave = function() { tip.style.display = 'none'; };
+          });
+        }
+        bindLabels();
+        // plotly redraws the axis labels (e.g. after zooming): bind them again
+        if (!el._orgTipBound) {
+          el.on('plotly_afterplot', bindLabels);
+          el._orgTipBound = true;
+        }
+      }
+    ", data = org_n)
   })
 }
 
